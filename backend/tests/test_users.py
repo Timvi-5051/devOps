@@ -102,6 +102,9 @@ class FakeDatabase:
         self.session.close()
         return False
 
+    def __getattr__(self, name):
+        return getattr(self.session, name)
+
 
 @pytest.fixture
 def api(monkeypatch):
