@@ -23,4 +23,4 @@ jobs:
           pip install pytest
 
       - name: Run all tests
-        run: pytest tests/
+        run: pytest backend/tests/
