@@ -20,7 +20,7 @@ os.environ.setdefault("DB_PASSWORD", "test")
 os.environ.setdefault("DB_NAME", "test")
 
 
-from user_backend.models import User
+from user_backend.models.user import User
 from user_backend.__main__ import app
 
 
