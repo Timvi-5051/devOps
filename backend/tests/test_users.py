@@ -138,7 +138,7 @@ def test_get_user(api):
 
     response = client.get("/api/v1/users/1")
 
-    assert response.status_code == 201
+    assert response.status_code == 200
     assert response.json() == {
         "id": 1,
         "name": "Alice",
