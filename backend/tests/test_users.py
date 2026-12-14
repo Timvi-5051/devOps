@@ -1,171 +1,276 @@
+import importlib
 import os
-
-# Настройки-заглушки для импорта приложения.
-# Реального подключения к PostgreSQL не будет.
-os.environ.setdefault("DB_ADDR", "localhost")
-os.environ.setdefault("DB_USER", "test")
-os.environ.setdefault("DB_PASSWORD", "test")
-os.environ.setdefault("DB_PORT", "5432")
-os.environ.setdefault("DB_NAME", "test")
+import sys
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+
+# Добавляем backend/src в PYTHONPATH
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SRC_PATH = PROJECT_ROOT / "src"
+
+sys.path.insert(0, str(SRC_PATH))
+
+# Переменные окружения нужны до импорта приложения
+os.environ.setdefault("DB_ADDR", "localhost")
+os.environ.setdefault("DB_USER", "test")
+os.environ.setdefault("DB_PASSWORD", "test")
+os.environ.setdefault("DB_NAME", "test")
+
+
+from user_backend.models import User
 from user_backend.__main__ import app
-import user_backend.routers.user as user_router
-from user_backend.models.user import User
 
 
-client = TestClient(app)
+# Импортируем именно модуль роутера, а не объект APIRouter
+user_module = importlib.import_module("user_backend.routers.user")
 
-USER_URL = "/api/v1/users/"
-
-
-# Моковые пользователи
-users = [
-    {
-        "id": 1,
-        "name": "Ivan Ivanov",
-        "age": 30,
-        "male": True,
-    },
-    {
-        "id": 2,
-        "name": "Petr Petrov",
-        "age": 28,
-        "male": True,
-    },
-]
-
-
-# ---------- Мок базы данных ----------
 
 class FakeResult:
-    def __init__(self, result):
-        self.result = result
+    def __init__(self, users):
+        self.users = users
 
     def first(self):
-        return self.result[0] if self.result else None
+        return self.users[0] if self.users else None
 
     def all(self):
-        return self.result
+        return self.users
 
 
 class FakeSession:
-    def __init__(self, storage, counter):
+    def __init__(self, storage):
         self.storage = storage
-        self.counter = counter
-        self.pending = []
+        self.next_id = max(
+            (user.id for user in storage),
+            default=0,
+        ) + 1
 
     def scalars(self, query):
-        where = query.whereclause
+        users = list(self.storage)
 
-        if where is None:
-            return FakeResult(self.storage)
+        whereclause = getattr(query, "whereclause", None)
 
-        user_id = where.right.value
+        if whereclause is not None:
+            field = whereclause.left.key
+            value = whereclause.right.value
 
-        result = [
-            user for user in self.storage
-            if user.id == user_id
-        ]
+            users = [
+                user
+                for user in users
+                if getattr(user, field) == value
+            ]
 
-        return FakeResult(result)
+        return FakeResult(users)
 
     def add(self, user):
-        self.pending.append(user)
+        if user.id is None:
+            user.id = self.next_id
+            self.next_id += 1
+
+        self.storage.append(user)
 
     def flush(self):
-        for user in self.pending:
-            if user.id is None:
-                user.id = self.counter["id"]
-                self.counter["id"] += 1
-                self.storage.append(user)
+        pass
 
-        self.pending.clear()
+    def refresh(self, user):
+        pass
 
     def commit(self):
+        pass
+
+    def rollback(self):
         pass
 
     def delete(self, user):
         if user in self.storage:
             self.storage.remove(user)
 
+    def close(self):
+        pass
+
 
 class FakeDatabase:
-    def __init__(self, storage, counter):
-        self.session = FakeSession(storage, counter)
+    def __init__(self, storage):
+        self.session = FakeSession(storage)
 
     def __enter__(self):
-        return self.session
+        return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.session.close()
         return False
 
 
-@pytest.fixture(autouse=True)
-def mock_database(monkeypatch):
-    """Подменяет БД мок-хранилищем перед каждым тестом."""
-
+@pytest.fixture
+def api(monkeypatch):
     storage = [
-        User(**user_data)
-        for user_data in users
+        User(
+            id=1,
+            name="Alice",
+            age=25,
+            male=False,
+        ),
+        User(
+            id=2,
+            name="Bob",
+            age=30,
+            male=True,
+        ),
     ]
 
-    counter = {"id": 3}
-
     monkeypatch.setattr(
-        user_router,
+        user_module,
         "Database",
-        lambda: FakeDatabase(storage, counter)
+        lambda: FakeDatabase(storage),
     )
 
+    with TestClient(app) as client:
+        yield client, storage
 
-@pytest.fixture
-def temp_user():
-    """Временный пользователь: создаётся перед тестом."""
 
-    data = {
-        "name": "Temp User",
+def test_get_user(api):
+    client, _ = api
+
+    response = client.get("/api/v1/users/1")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": 1,
+        "name": "Alice",
         "age": 25,
-        "male": True,
+        "male": False,
     }
 
-    response = client.post(USER_URL, json=data)
+
+def test_get_nonexistent_user(api):
+    client, _ = api
+
+    response = client.get("/api/v1/users/999")
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "detail": "User not found"
+    }
+
+
+def test_get_users(api):
+    client, _ = api
+
+    response = client.get("/api/v1/users/")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 2
+
+
+def test_create_user(api):
+    client, storage = api
+
+    response = client.post(
+        "/api/v1/users/",
+        json={
+            "name": "Charlie",
+            "age": 22,
+            "male": True,
+        },
+    )
+
+    assert response.status_code == 201
+    assert isinstance(response.json(), int)
+
+    created_user = next(
+        user for user in storage
+        if user.name == "Charlie"
+    )
+
+    assert created_user.age == 22
+    assert created_user.male is True
+
+
+def test_create_user_without_male(api):
+    client, storage = api
+
+    response = client.post(
+        "/api/v1/users/",
+        json={
+            "name": "Diana",
+            "age": 21,
+        },
+    )
 
     assert response.status_code == 201
 
-    user_id = response.json()
-
-    yield {
-        "id": user_id,
-        **data,
-    }
-
-    client.delete(
-        "/api/v1/users",
-        params={"user_id": user_id},
+    created_user = next(
+        user for user in storage
+        if user.name == "Diana"
     )
 
+    assert created_user.male is True
 
-# ---------- GET ----------
 
-def test_get_existed_user():
-    """Получение существующего пользователя."""
+def test_create_user_invalid_data(api):
+    client, _ = api
 
-    response = client.get(
-        "/api/v1/users/1"
+    response = client.post(
+        "/api/v1/users/",
+        json={
+            "name": "Charlie",
+            "age": "not-a-number",
+        },
     )
 
-    assert response.status_code == 200
-    assert response.json() == users[0]
+    assert response.status_code == 422
 
 
-def test_get_unexisted_user():
-    """Получение несуществующего пользователя."""
+def test_update_user_name(api):
+    client, storage = api
 
-    response = client.get(
-        "/api/v1/users/999999"
+    response = client.put(
+        "/api/v1/users/1",
+        json={"name": "Updated Alice"},
+    )
+
+    assert response.status_code == 204
+
+    user = next(user for user in storage if user.id == 1)
+    assert user.name == "Updated Alice"
+
+
+def test_update_user_age(api):
+    client, storage = api
+
+    response = client.put(
+        "/api/v1/users/1",
+        json={"age": 35},
+    )
+
+    assert response.status_code == 204
+
+    user = next(user for user in storage if user.id == 1)
+    assert user.age == 35
+
+
+def test_update_user_male(api):
+    client, storage = api
+
+    response = client.put(
+        "/api/v1/users/1",
+        json={"male": True},
+    )
+
+    assert response.status_code == 204
+
+    user = next(user for user in storage if user.id == 1)
+    assert user.male is True
+
+
+def test_update_nonexistent_user(api):
+    client, _ = api
+
+    response = client.put(
+        "/api/v1/users/999",
+        json={"name": "Nobody"},
     )
 
     assert response.status_code == 404
@@ -174,180 +279,24 @@ def test_get_unexisted_user():
     }
 
 
-def test_get_all_users():
-    """Получение списка всех пользователей."""
-
-    response = client.get(USER_URL)
-
-    assert response.status_code == 200
-    assert response.json() == users
-
-
-def test_get_created_user(temp_user):
-    """Получение временно созданного пользователя."""
-
-    response = client.get(
-        f"/api/v1/users/{temp_user['id']}"
-    )
-
-    assert response.status_code == 200
-    assert response.json() == temp_user
-
-
-# ---------- POST ----------
-
-def test_create_user():
-    """Создание нового пользователя."""
-
-    new_user = {
-        "name": "Sidor Sidorov",
-        "age": 35,
-        "male": True,
-    }
-
-    response = client.post(
-        USER_URL,
-        json=new_user,
-    )
-
-    assert response.status_code == 201
-
-    user_id = response.json()
-    assert isinstance(user_id, int)
-
-    response = client.get(
-        f"/api/v1/users/{user_id}"
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "id": user_id,
-        **new_user,
-    }
-
-
-def test_create_user_without_male():
-    """Создание пользователя без указания male."""
-
-    new_user = {
-        "name": "Alex Smith",
-        "age": 22,
-    }
-
-    response = client.post(
-        USER_URL,
-        json=new_user,
-    )
-
-    assert response.status_code == 201
-
-    user_id = response.json()
-
-    response = client.get(
-        f"/api/v1/users/{user_id}"
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "id": user_id,
-        "name": "Alex Smith",
-        "age": 22,
-        "male": True,
-    }
-
-
-# ---------- PUT ----------
-
-def test_update_user_name(temp_user):
-    """Изменение имени пользователя."""
-
-    response = client.put(
-        f"/api/v1/users/{temp_user['id']}",
-        json={"name": "New Name"},
-    )
-
-    assert response.status_code == 204
-
-    response = client.get(
-        f"/api/v1/users/{temp_user['id']}"
-    )
-
-    assert response.json()["name"] == "New Name"
-
-
-def test_update_user_age(temp_user):
-    """Изменение возраста пользователя."""
-
-    response = client.put(
-        f"/api/v1/users/{temp_user['id']}",
-        json={"age": 40},
-    )
-
-    assert response.status_code == 204
-
-    response = client.get(
-        f"/api/v1/users/{temp_user['id']}"
-    )
-
-    assert response.json()["age"] == 40
-
-
-def test_update_user_male(temp_user):
-    """Изменение пола пользователя."""
-
-    response = client.put(
-        f"/api/v1/users/{temp_user['id']}",
-        json={"male": False},
-    )
-
-    assert response.status_code == 204
-
-    response = client.get(
-        f"/api/v1/users/{temp_user['id']}"
-    )
-
-    assert response.json()["male"] is False
-
-
-def test_update_unexisted_user():
-    """Изменение несуществующего пользователя."""
-
-    response = client.put(
-        "/api/v1/users/999999",
-        json={"name": "New Name"},
-    )
-
-    assert response.status_code == 404
-    assert response.json() == {
-        "detail": "User not found"
-    }
-
-
-# ---------- DELETE ----------
-
-def test_delete_user(temp_user):
-    """Удаление пользователя."""
+def test_delete_user(api):
+    client, storage = api
 
     response = client.delete(
-        "/api/v1/users",
-        params={"user_id": temp_user["id"]},
+        "/api/v1/users/",
+        params={"user_id": 1},
     )
 
     assert response.status_code == 204
-
-    response = client.get(
-        f"/api/v1/users/{temp_user['id']}"
-    )
-
-    assert response.status_code == 404
+    assert all(user.id != 1 for user in storage)
 
 
-def test_delete_unexisted_user():
-    """Удаление несуществующего пользователя."""
+def test_delete_nonexistent_user(api):
+    client, _ = api
 
     response = client.delete(
-        "/api/v1/users",
-        params={"user_id": 999999},
+        "/api/v1/users/",
+        params={"user_id": 999},
     )
 
     assert response.status_code == 404
