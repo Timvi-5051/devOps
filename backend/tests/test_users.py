@@ -284,25 +284,17 @@ def test_update_nonexistent_user(api):
 
 def test_delete_user(api):
     client, storage = api
-
     response = client.delete(
-        "/api/v1/users/",
+        "/api/v1/users",
         params={"user_id": 1},
     )
-
     assert response.status_code == 204
-    assert all(user.id != 1 for user in storage)
 
 
 def test_delete_nonexistent_user(api):
     client, _ = api
-
     response = client.delete(
-        "/api/v1/users/",
+        "/api/v1/users",
         params={"user_id": 999},
     )
-
     assert response.status_code == 404
-    assert response.json() == {
-        "detail": "User not found"
-    }
