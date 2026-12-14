@@ -8,6 +8,11 @@ on:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    env:
+      DB_ADDR: localhost
+      DB_USER: test
+      DB_PASSWORD: test
+      DB_NAME: test_db
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
